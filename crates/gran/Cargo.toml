@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
+
+[package]
+name = "gran"
+description = "MicroVM initramfs builder, QEMU/KVM runner, and HTTP benchmark CLI for GranOS and Linux parity"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gran"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+# Deterministic gzip compression for opt-in `.cpio.gz` initramfs output.
+flate2 = "1"
+# Linux `sched_setaffinity` for `--pin-cpus` and POSIX process signaling.
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

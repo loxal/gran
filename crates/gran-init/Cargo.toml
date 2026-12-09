@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
+
+[package]
+name = "gran-init"
+description = "Minimal static-musl PID 1 supervisor for GranOS and Linux KVM microVMs"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gran-init"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"

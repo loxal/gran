@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
+
+# Pinned upstream Asterinas framekernel OS substrate and Linux baseline pins
+# for GranOS.
+# PVH direct boot (upstream PR #3765) is included at this revision so QEMU q35
+# can boot the exact same initramfs image as a stock Linux baseline kernel.
+# QEMU microvm is not usable with Asterinas TAP networking because upstream
+# virtio-mmio misses microvm RX IRQs (and microvm lacks max-ram-below-4g).
+
+[asterinas]
+repo = "https://github.com/asterinas/asterinas"
+release = "v0.19.0"
+rev = "6b1ee8397bf00630b7db939e32c82ffcc4be9741"
+rust_toolchain = "nightly-2026-11-16"
+vdso_repo = "https://github.com/asterinas/linux_vdso"
+vdso_rev = "8af571775a3d3a1df3e84fc9709b9d6b160c771a"
+kernel_dev_image = "docker.io/asterinas/kernel-dev:0.19.0-20261119"
+linux_baseline_repo = "https://github.com/asterinas/linux_binary_cache"
+linux_baseline_rev = "cb44d672f4342b5b0d5ea5a95ebbb05383468cca"
+linux_baseline_path = "6.16.0/vmlinuz"
