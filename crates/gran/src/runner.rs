@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -48,10 +48,12 @@ pub struct ReadyEvent {
 pub struct RunOutcome {
     pub ready: ReadyEvent,
     pub host_ready_ms: u64,
+    pub host_peak_rss_kib: Option<u64>,
     pub probe: Option<serde_json::Value>,
     pub rss_kib: BTreeMap<String, Option<u64>>,
     pub self_check: Option<String>,
     pub exit_status: Option<String>,
+    pub guest_exit_code: Option<i32>,
     pub smoke_checks: Vec<SmokeResult>,
 }
 
@@ -430,33 +432,214 @@ pub fn parse_exit_line(line: &str) -> Option<String> {
     Some(rest.to_string())
 }
 
+/// Extract the numeric guest exit code from a `GRAN_EXIT` status token
+/// (such as `"exit-code:0"` or `"exit-code:2"`). Returns `None` for signal
+/// terminations (such as `"signal:9"`) or unrecognized statuses.
+pub fn parse_guest_exit_code(status: &str) -> Option<i32> {
+    status
+        .strip_prefix("exit-code:")
+        .or_else(|| status.strip_prefix("exit:"))
+        .and_then(|raw| raw.parse::<i32>().ok())
+}
+
 /// Parse a `GRAN_SELF_CHECK ...` line.
 pub fn parse_self_check_line(line: &str) -> Option<String> {
     let idx = line.find("GRAN_SELF_CHECK")?;
     Some(line[idx + "GRAN_SELF_CHECK".len()..].trim().to_string())
 }
 
+/// Convert a POSIX `rusage.ru_maxrss` reading into KiB.
+///
+/// Linux reports `ru_maxrss` directly in KiB; macOS reports bytes.
+fn normalize_ru_maxrss_kib(raw_maxrss: u64, bytes_unit: bool) -> Option<u64> {
+    if raw_maxrss == 0 {
+        return None;
+    }
+    let kib = if bytes_unit {
+        raw_maxrss / 1024
+    } else {
+        raw_maxrss
+    };
+    (kib > 0).then_some(kib)
+}
+
+fn rusage_maxrss_kib(usage: &libc::rusage) -> Option<u64> {
+    let val = u64::try_from(usage.ru_maxrss).ok()?;
+    normalize_ru_maxrss_kib(val, cfg!(any(target_os = "macos", target_os = "ios")))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReapedChild {
+    raw_status: Option<libc::c_int>,
+    peak_rss_kib: Option<u64>,
+}
+
+impl ReapedChild {
+    fn format_status(&self) -> String {
+        match self.raw_status {
+            Some(raw) if libc::WIFEXITED(raw) => {
+                format!("exit status: {}", libc::WEXITSTATUS(raw))
+            }
+            Some(raw) if libc::WIFSIGNALED(raw) => {
+                format!("signal: {}", libc::WTERMSIG(raw))
+            }
+            Some(raw) => format!("raw status: {raw}"),
+            None => "already reaped".to_string(),
+        }
+    }
+}
+
+/// RAII owner of a spawned QEMU child process with explicit single-reap
+/// `wait4(2)` state tracking.
+///
+/// All reaping flows through `wait4(2)` so host peak QEMU RSS (`ru_maxrss`) is
+/// recorded on every exit path and `Drop`/`shutdown` never signals or
+/// double-waits an already-reaped PID.
 struct QemuChildGuard {
     child: Child,
+    pid: libc::pid_t,
+    reaped: Option<ReapedChild>,
 }
 
 impl QemuChildGuard {
     fn new(child: Child) -> Self {
-        Self { child }
+        let pid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+        Self {
+            child,
+            pid,
+            reaped: None,
+        }
     }
 
-    fn child_mut(&mut self) -> &mut Child {
-        &mut self.child
+    fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    fn is_reaped(&self) -> bool {
+        self.reaped.is_some()
+    }
+
+    fn peak_rss_kib(&self) -> Option<u64> {
+        self.reaped.as_ref().and_then(|r| r.peak_rss_kib)
+    }
+
+    /// Non-blocking `wait4(pid, ..., WNOHANG, &rusage)` with `EINTR` retry.
+    fn try_wait(&mut self) -> Result<Option<ReapedChild>, String> {
+        if let Some(reaped) = self.reaped {
+            return Ok(Some(reaped));
+        }
+        if self.pid <= 0 {
+            self.reaped = Some(ReapedChild {
+                raw_status: None,
+                peak_rss_kib: None,
+            });
+            return Err("invalid child PID".to_string());
+        }
+        let mut status: libc::c_int = 0;
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        loop {
+            let rc = unsafe { libc::wait4(self.pid, &mut status, libc::WNOHANG, &mut usage) };
+            if rc == self.pid {
+                let reaped = ReapedChild {
+                    raw_status: Some(status),
+                    peak_rss_kib: rusage_maxrss_kib(&usage),
+                };
+                self.reaped = Some(reaped);
+                return Ok(Some(reaped));
+            }
+            if rc == 0 {
+                return Ok(None);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                self.reaped = Some(ReapedChild {
+                    raw_status: None,
+                    peak_rss_kib: None,
+                });
+            }
+            return Err(format!("wait4(WNOHANG) for pid {}: {err}", self.pid));
+        }
+    }
+
+    /// Blocking `wait4(pid, ..., 0, &rusage)` with `EINTR` retry.
+    fn wait_with_rusage(&mut self) -> Result<ReapedChild, String> {
+        if let Some(reaped) = self.reaped {
+            return Ok(reaped);
+        }
+        if self.pid <= 0 {
+            self.reaped = Some(ReapedChild {
+                raw_status: None,
+                peak_rss_kib: None,
+            });
+            return Err("invalid child PID".to_string());
+        }
+        let mut status: libc::c_int = 0;
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        loop {
+            let rc = unsafe { libc::wait4(self.pid, &mut status, 0, &mut usage) };
+            if rc == self.pid {
+                let reaped = ReapedChild {
+                    raw_status: Some(status),
+                    peak_rss_kib: rusage_maxrss_kib(&usage),
+                };
+                self.reaped = Some(reaped);
+                return Ok(reaped);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                self.reaped = Some(ReapedChild {
+                    raw_status: None,
+                    peak_rss_kib: None,
+                });
+            }
+            return Err(format!("wait4 for pid {}: {err}", self.pid));
+        }
     }
 
     fn shutdown(&mut self) {
-        shutdown_qemu(&mut self.child);
+        if self.is_reaped() {
+            return;
+        }
+        if matches!(self.try_wait(), Ok(Some(_))) || self.is_reaped() {
+            return;
+        }
+        if self.pid > 0 {
+            unsafe {
+                let _ = libc::kill(self.pid, libc::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if matches!(self.try_wait(), Ok(Some(_))) || self.is_reaped() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if matches!(self.try_wait(), Ok(Some(_))) || self.is_reaped() {
+            return;
+        }
+        if self.pid > 0 {
+            unsafe {
+                let _ = libc::kill(self.pid, libc::SIGKILL);
+            }
+            let _ = self.wait_with_rusage();
+        }
     }
 }
 
 impl Drop for QemuChildGuard {
     fn drop(&mut self) {
-        shutdown_qemu(&mut self.child);
+        self.shutdown();
     }
 }
 
@@ -573,11 +756,22 @@ pub fn run_qemu(spec: &QemuSpec, opts: &RunOptions) -> Result<RunOutcome, String
             "--guest-ip is only valid with --mode service, --smoke, and --net tap".to_string(),
         );
     }
-    if opts.smoke && spec.mode == "service" && matches!(spec.net, NetConfig::None) {
-        return Err(
-            "--smoke in service mode requires networking (use --self-check instead with --net none)"
-                .to_string(),
-        );
+    if opts.smoke && spec.mode == "service" {
+        match &spec.net {
+            NetConfig::None => {
+                return Err(
+                    "--smoke in service mode requires networking (use --self-check instead with --net none)"
+                        .to_string(),
+                );
+            }
+            NetConfig::User { hostfwds, .. } if hostfwds.is_empty() && opts.smoke_url.is_none() => {
+                return Err(
+                    "--smoke in service mode with --net user requires --hostfwd HOST_PORT:GUEST_PORT or --smoke-url http://..."
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
     }
     if opts.smoke
         && let Some(url) = opts.smoke_url.as_deref()
@@ -617,7 +811,7 @@ pub fn run_qemu(spec: &QemuSpec, opts: &RunOptions) -> Result<RunOutcome, String
 
     let (tx, rx) = mpsc::channel::<String>();
 
-    if let Some(stdout) = qemu.child_mut().stdout.take() {
+    if let Some(stdout) = qemu.take_stdout() {
         let tx_out = tx.clone();
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -626,7 +820,7 @@ pub fn run_qemu(spec: &QemuSpec, opts: &RunOptions) -> Result<RunOutcome, String
             }
         });
     }
-    if let Some(stderr) = qemu.child_mut().stderr.take() {
+    if let Some(stderr) = qemu.take_stderr() {
         let tx_err = tx.clone();
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
@@ -695,7 +889,8 @@ pub fn run_qemu(spec: &QemuSpec, opts: &RunOptions) -> Result<RunOutcome, String
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                if let Ok(Some(status)) = qemu.child_mut().try_wait() {
+                if let Ok(Some(reaped)) = qemu.try_wait() {
+                    let status = reaped.format_status();
                     drain_serial_after_exit(
                         &rx,
                         &mut state,
@@ -719,11 +914,7 @@ pub fn run_qemu(spec: &QemuSpec, opts: &RunOptions) -> Result<RunOutcome, String
                 if state.ready.is_some() {
                     break;
                 }
-                let status = qemu
-                    .child_mut()
-                    .wait()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|e| e.to_string());
+                let status = wait_status_or_shutdown(&mut qemu, Duration::from_secs(2));
                 let tail = state.tail_lines.join("\n");
                 return Err(format!(
                     "QEMU closed serial stream ({status}) before GRAN_READY\nlast serial lines:\n{tail}"
@@ -740,6 +931,19 @@ pub fn run_qemu(spec: &QemuSpec, opts: &RunOptions) -> Result<RunOutcome, String
     let mut smoke_checks = Vec::new();
 
     if opts.smoke {
+        let self_poweroff = ready.mode == "probe" || ready.mode == "exec";
+        if self_poweroff {
+            // Guest powers off on its own after emitting markers; wait briefly
+            // for clean exit before falling back to SIGTERM.
+            wait_for_clean_exit_or_shutdown(
+                &mut qemu,
+                &rx,
+                &mut state,
+                start,
+                opts.echo_serial,
+                Duration::from_secs(5),
+            );
+        }
         smoke_checks = run_smoke_checks(
             spec,
             opts,
@@ -747,7 +951,9 @@ pub fn run_qemu(spec: &QemuSpec, opts: &RunOptions) -> Result<RunOutcome, String
             state.probe.as_ref(),
             state.exit_status.as_deref(),
         );
-        qemu.shutdown();
+        if !self_poweroff {
+            qemu.shutdown();
+        }
         let failed: Vec<&SmokeResult> = smoke_checks.iter().filter(|c| !c.ok).collect();
         if !failed.is_empty() {
             let summary = failed
@@ -758,32 +964,18 @@ pub fn run_qemu(spec: &QemuSpec, opts: &RunOptions) -> Result<RunOutcome, String
             return Err(format!("smoke checks failed: {summary}"));
         }
     } else if spec.exit_after_ready || ready.mode == "probe" || ready.mode == "exec" {
-        // Guest will power off on its own; wait briefly then force-clean.
-        let wait_end = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < wait_end {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(line) => state.observe_line(line, start, opts.echo_serial),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-            if let Ok(Some(_)) = qemu.child_mut().try_wait() {
-                drain_serial_after_exit(
-                    &rx,
-                    &mut state,
-                    start,
-                    opts.echo_serial,
-                    wait_end.saturating_duration_since(Instant::now()),
-                );
-                break;
-            }
-        }
-        qemu.shutdown();
-        if ready.mode == "exec" {
-            match state.exit_status.as_deref() {
-                Some("exit-code:0") => {}
-                Some(status) => return Err(format!("guest exec failed: {status}")),
-                None => return Err("guest exec never emitted GRAN_EXIT status".to_string()),
-            }
+        // Guest will power off on its own; wait briefly for clean exit (capturing
+        // full wait4 peak RSS), then force-clean if it stalls.
+        wait_for_clean_exit_or_shutdown(
+            &mut qemu,
+            &rx,
+            &mut state,
+            start,
+            opts.echo_serial,
+            Duration::from_secs(5),
+        );
+        if ready.mode == "exec" && state.exit_status.is_none() {
+            return Err("guest exec never emitted GRAN_EXIT status".to_string());
         }
     } else {
         // Serving mode: stream serial output until Ctrl-C / SIGTERM; any
@@ -803,7 +995,8 @@ pub fn run_qemu(spec: &QemuSpec, opts: &RunOptions) -> Result<RunOutcome, String
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Ok(Some(status)) = qemu.child_mut().try_wait() {
+                    if let Ok(Some(reaped)) = qemu.try_wait() {
+                        let status = reaped.format_status();
                         drain_serial_after_exit(
                             &rx,
                             &mut state,
@@ -844,13 +1037,16 @@ pub fn run_qemu(spec: &QemuSpec, opts: &RunOptions) -> Result<RunOutcome, String
         }
     }
 
+    let guest_exit_code = state.exit_status.as_deref().and_then(parse_guest_exit_code);
     Ok(RunOutcome {
         ready,
         host_ready_ms: state.host_ready_ms,
+        host_peak_rss_kib: qemu.peak_rss_kib(),
         probe: state.probe,
         rss_kib: state.rss_kib,
         self_check: state.self_check,
         exit_status: state.exit_status,
+        guest_exit_code,
         smoke_checks,
     })
 }
@@ -861,8 +1057,13 @@ fn default_smoke_url(spec: &QemuSpec, opts: &RunOptions) -> Result<String, Strin
     }
     match &spec.net {
         NetConfig::User { hostfwds, .. } => {
-            let port = hostfwds.first().map_or(18080, |pf| pf.host_port);
-            Ok(format!("http://127.0.0.1:{port}/health"))
+            let Some(pf) = hostfwds.first() else {
+                return Err(
+                    "--smoke in service mode with --net user requires --hostfwd HOST_PORT:GUEST_PORT or --smoke-url http://..."
+                        .to_string(),
+                );
+            };
+            Ok(format!("http://127.0.0.1:{}/health", pf.host_port))
         }
         NetConfig::Tap { .. } => {
             let ip = opts.guest_ip.as_deref().unwrap_or("10.0.2.15");
@@ -1172,39 +1373,56 @@ fn read_smoke_chunked_body<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> Res
     }
 }
 
+fn wait_for_clean_exit_or_shutdown(
+    qemu: &mut QemuChildGuard,
+    rx: &mpsc::Receiver<String>,
+    state: &mut SerialState,
+    start: Instant,
+    echo_serial: bool,
+    wait_budget: Duration,
+) {
+    let wait_end = Instant::now() + wait_budget;
+    let mut serial_open = true;
+    while Instant::now() < wait_end {
+        if STOP_REQUESTED.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Ok(Some(_)) = qemu.try_wait() {
+            if serial_open {
+                drain_serial_after_exit(
+                    rx,
+                    state,
+                    start,
+                    echo_serial,
+                    wait_end.saturating_duration_since(Instant::now()),
+                );
+            }
+            break;
+        }
+        if serial_open {
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(line) => state.observe_line(line, start, echo_serial),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => serial_open = false,
+            }
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    qemu.shutdown();
+}
+
 fn wait_status_or_shutdown(qemu: &mut QemuChildGuard, wait_budget: Duration) -> String {
     let deadline = Instant::now() + wait_budget;
     while Instant::now() < deadline {
-        match qemu.child_mut().try_wait() {
-            Ok(Some(status)) => return status.to_string(),
+        match qemu.try_wait() {
+            Ok(Some(reaped)) => return reaped.format_status(),
             Ok(None) => thread::sleep(Duration::from_millis(25)),
-            Err(err) => return err.to_string(),
+            Err(err) => return err,
         }
     }
     qemu.shutdown();
     "serial stream closed".to_string()
-}
-
-fn shutdown_qemu(child: &mut Child) {
-    if let Ok(Some(_)) = child.try_wait() {
-        return;
-    }
-    if let Ok(pid) = i32::try_from(child.id())
-        && pid > 0
-    {
-        unsafe {
-            let _ = libc::kill(pid, libc::SIGTERM);
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if let Ok(Some(_)) = child.try_wait() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -1362,7 +1580,9 @@ mod tests {
                 vhost: false,
                 offloads: Offloads::Off,
             },
+            vsock_cid: None,
             data_disk: None,
+            ro_disk: None,
             mode: "service".to_string(),
             exit_after_ready: false,
             self_check: false,
@@ -1444,7 +1664,9 @@ mod tests {
                 }],
                 offloads: Offloads::Off,
             },
+            vsock_cid: None,
             data_disk: None,
+            ro_disk: None,
             mode: "service".to_string(),
             exit_after_ready: true,
             self_check: false,
@@ -1484,6 +1706,30 @@ mod tests {
             ..RunOptions::default()
         };
         assert!(run_qemu(&spec, &wrong_mode_opts).is_err());
+
+        // Service mode `--net user --smoke` fails fast when neither --hostfwd nor --smoke-url is set.
+        spec.mode = "service".to_string();
+        spec.net = NetConfig::User {
+            hostfwds: Vec::new(),
+            offloads: Offloads::Off,
+        };
+        let err_no_fwd = run_qemu(&spec, &opts).unwrap_err();
+        assert!(err_no_fwd.contains("--hostfwd"));
+        assert!(err_no_fwd.contains("--smoke-url"));
+        assert!(default_smoke_url(&spec, &opts).is_err());
+
+        // With explicit --hostfwd, default_smoke_url derives from the first host port.
+        spec.net = NetConfig::User {
+            hostfwds: vec![PortForward {
+                host_port: 19090,
+                guest_port: 8080,
+            }],
+            offloads: Offloads::Off,
+        };
+        assert_eq!(
+            default_smoke_url(&spec, &opts).unwrap(),
+            "http://127.0.0.1:19090/health"
+        );
     }
 
     #[test]
@@ -1595,7 +1841,9 @@ mod tests {
             cpus: 1,
             memory_mib: 512,
             net: NetConfig::None,
+            vsock_cid: None,
             data_disk: None,
+            ro_disk: None,
             mode: mode.to_string(),
             exit_after_ready: false,
             self_check: false,
@@ -1652,7 +1900,125 @@ mod tests {
         );
         let outcome = run_qemu(&make_spec(&ok_exec_bin, "exec"), &opts).unwrap();
         assert_eq!(outcome.exit_status.as_deref(), Some("exit-code:0"));
+        assert_eq!(outcome.guest_exit_code, Some(0));
+        assert!(
+            outcome.host_peak_rss_kib.is_some_and(|rss| rss > 0),
+            "expected positive wait4 host_peak_rss_kib, got: {:?}",
+            outcome.host_peak_rss_kib
+        );
+
+        // 4. Non-zero guest exec exit still returns structured RunOutcome with
+        // exact guest_exit_code and host_peak_rss_kib (never discards JSON).
+        let fail_exec_bin = write_script(
+            "fake-qemu-exec-fail2.sh",
+            "#!/bin/sh\necho 'GRAN_EXIT name=app status=exit-code:2'\necho 'GRAN_READY mode=exec boot_ms=4 kernel=Linux:5.13.0'\necho 'GRAN_RSS init_kib=500 total_kib=500'\nexit 0\n",
+        );
+        let fail_outcome = run_qemu(&make_spec(&fail_exec_bin, "exec"), &opts).unwrap();
+        assert_eq!(fail_outcome.exit_status.as_deref(), Some("exit-code:2"));
+        assert_eq!(fail_outcome.guest_exit_code, Some(2));
+        assert!(fail_outcome.host_peak_rss_kib.is_some_and(|rss| rss > 0));
+
+        // 5. Signal-terminated guest exec preserves exit_status with guest_exit_code=None.
+        let sig_exec_bin = write_script(
+            "fake-qemu-exec-sig9.sh",
+            "#!/bin/sh\necho 'GRAN_EXIT name=app status=signal:9'\necho 'GRAN_READY mode=exec boot_ms=4 kernel=Linux:5.13.0'\necho 'GRAN_RSS init_kib=500 total_kib=500'\nexit 0\n",
+        );
+        let sig_outcome = run_qemu(&make_spec(&sig_exec_bin, "exec"), &opts).unwrap();
+        assert_eq!(sig_outcome.exit_status.as_deref(), Some("signal:9"));
+        assert_eq!(sig_outcome.guest_exit_code, None);
+        assert!(sig_outcome.host_peak_rss_kib.is_some_and(|rss| rss > 0));
+
+        // 6. --smoke in self-powering-off probe/exec modes waits briefly for clean
+        // QEMU exit rather than immediately sending SIGTERM.
+        let smoke_opts = RunOptions {
+            timeout: Duration::from_secs(5),
+            smoke: true,
+            echo_serial: false,
+            ..RunOptions::default()
+        };
+        let term_marker = dir.join("sigterm-received");
+        let probe_smoke_bin = write_script(
+            "fake-qemu-probe-smoke.sh",
+            &format!(
+                "#!/bin/sh\ntrap 'echo signaled > \"{}\" ; exit 143' TERM\necho 'GRAN_PROBE {{\"getrandom_ok\":true,\"bind_loopback_ok\":true,\"bind_eth0_ok\":false,\"flock_ok\":true}}'\necho 'GRAN_READY mode=probe boot_ms=2 kernel=Linux:5.13.0'\necho 'GRAN_RSS init_kib=500 total_kib=500'\nsleep 0.08\nexit 0\n",
+                term_marker.display()
+            ),
+        );
+        let probe_outcome = run_qemu(&make_spec(&probe_smoke_bin, "probe"), &smoke_opts).unwrap();
+        assert_eq!(probe_outcome.smoke_checks.len(), 1);
+        assert!(probe_outcome.smoke_checks[0].ok);
+        assert!(probe_outcome.host_peak_rss_kib.is_some_and(|rss| rss > 0));
+        assert!(
+            !term_marker.exists(),
+            "probe --smoke sent premature SIGTERM to self-exiting QEMU"
+        );
+
+        let exec_smoke_bin = write_script(
+            "fake-qemu-exec-smoke.sh",
+            &format!(
+                "#!/bin/sh\ntrap 'echo signaled > \"{}\" ; exit 143' TERM\necho 'GRAN_EXIT name=app status=exit-code:0'\necho 'GRAN_READY mode=exec boot_ms=3 kernel=Linux:5.13.0'\necho 'GRAN_RSS init_kib=500 total_kib=500'\nsleep 0.08\nexit 0\n",
+                term_marker.display()
+            ),
+        );
+        let exec_smoke_outcome =
+            run_qemu(&make_spec(&exec_smoke_bin, "exec"), &smoke_opts).unwrap();
+        assert_eq!(exec_smoke_outcome.smoke_checks.len(), 1);
+        assert!(exec_smoke_outcome.smoke_checks[0].ok);
+        assert_eq!(exec_smoke_outcome.guest_exit_code, Some(0));
+        assert!(
+            exec_smoke_outcome
+                .host_peak_rss_kib
+                .is_some_and(|rss| rss > 0)
+        );
+        assert!(
+            !term_marker.exists(),
+            "exec --smoke sent premature SIGTERM to self-exiting QEMU"
+        );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_ru_maxrss_and_tracks_single_reap_guard() {
+        // Linux reports KiB directly; macOS reports bytes.
+        assert_eq!(normalize_ru_maxrss_kib(133_336, false), Some(133_336));
+        assert_eq!(normalize_ru_maxrss_kib(133_336 * 1024, true), Some(133_336));
+        assert_eq!(normalize_ru_maxrss_kib(0, false), None);
+        assert_eq!(normalize_ru_maxrss_kib(0, true), None);
+        assert_eq!(normalize_ru_maxrss_kib(512, true), None);
+
+        // Negative ru_maxrss yields None.
+        let mut neg_usage: libc::rusage = unsafe { std::mem::zeroed() };
+        neg_usage.ru_maxrss = -1;
+        assert_eq!(rusage_maxrss_kib(&neg_usage), None);
+
+        // parse_guest_exit_code handles exit-code:N, exit:N, and signal:S.
+        assert_eq!(parse_guest_exit_code("exit-code:0"), Some(0));
+        assert_eq!(parse_guest_exit_code("exit-code:2"), Some(2));
+        assert_eq!(parse_guest_exit_code("exit:42"), Some(42));
+        assert_eq!(parse_guest_exit_code("signal:9"), None);
+        assert_eq!(parse_guest_exit_code("raw-status:1"), None);
+
+        // QemuChildGuard captures peak RSS once via wait4 and never double-waits.
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut guard = QemuChildGuard::new(child);
+        assert!(!guard.is_reaped());
+        let first = guard.wait_with_rusage().unwrap();
+        assert!(guard.is_reaped());
+        assert_eq!(first.format_status(), "exit status: 0");
+        assert!(first.peak_rss_kib.is_some_and(|rss| rss > 0));
+        // Subsequent wait/try_wait/shutdown calls are idempotent and keep captured RSS.
+        assert_eq!(
+            guard.try_wait().unwrap().and_then(|r| r.peak_rss_kib),
+            first.peak_rss_kib
+        );
+        guard.shutdown();
+        assert_eq!(guard.peak_rss_kib(), first.peak_rss_kib);
     }
 }

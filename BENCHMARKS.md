@@ -29,7 +29,7 @@ Three representative static-musl Rust workloads were benchmarked identically acr
 - **`app`** (`~42.7-49.7 MiB` static-PIE musl binary): Rust HTTP/web application server (Tokio/Axum)
   serving `/health`, `/ready`, and deterministic static fixtures (`/payload-4k.bin` 4,096 B,
   `/payload-4k.txt` 4,096 B, `/payload-64k.bin` 65,536 B) from in-RAM initramfs.
-- **`stack`**: Two-process stack running `proxy` (`:8443` TLS) -> `app` (`127.0.0.1:3000`) inside a
+- **`stack`**: Two-process stack running `proxy` (`:8443` TLS) => `app` (`127.0.0.1:3000`) inside a
   single guest VM or paired containers.
 
 Steady-state cells ran a `2 s` warmup (absorbing Asterinas TAP's cold ARP resolution) followed by
@@ -244,7 +244,82 @@ Recommendation for static-musl Rust services targeting GranOS or `FROM scratch` 
 `tikv-jemallocator` under `[target.'cfg(target_env = "musl")'.dependencies]`. Avoid `mimalloc` on
 memory-constrained or no-swap hosts where thread bursts and `0.0%` cooldown reclamation risk OOM.
 
-### 5. Measurement scope and limitations
+### 5. Host-Guest IPC, Read-Only Input Disk, and Outbound Networking Probes
+
+Measured on the same `x86_64` bare-metal Linux testbed (`QEMU 10.2.1` KVM, Asterinas v0.19.0
+`6b1ee839` PVH, `SMP=1`, `512M`, stripped `q35`, slim `1,424,884 B` / `1.36 MiB` uncompressed
+`.cpio`). IPC and read-only disk probes ran completely network-free (`--net none` / `-nic none`).
+
+#### Host-guest IPC: `AF_VSOCK` vs `virtio-console` vs second ISA serial
+
+Each working transport exchanged a `4,096 B` JSON request and a `102,400 B` (`100 KiB`) JSON
+response with 4-byte big-endian length framing and exact SHA-256 verification on every round:
+
+| Transport and Configuration | Status | Connect (ms) | Median RTT [min, max] (ms) | Throughput | Peak Host QEMU RSS | Caveats |
+| --- | --- | ---: | --- | ---: | ---: | --- |
+| **`AF_VSOCK`** host => guest (`vhost-vsock-pci`, `guest-cid=3`, `:5555`) | `5/5` x2 runs PASS | `0.097-0.099` | `3.03-3.15` `[1.18, 5.79]` (r0 `1.18-1.41`) | `32.2-33.5 MiB/s` | `130,656 KiB` (`127.6 MiB`) | Zero log leakage; guest read `4-19 us`, write `13-247 us`; total VM `482.0-494.8 ms` |
+| **`AF_VSOCK`** guest => host (`VMADDR_CID_HOST=2`, `:5556`) | `5/5` x2 runs PASS | `0.090-0.094` | `3.13-3.77` (r0 `1.11-2.12`) | `27.0-32.5 MiB/s` | - | Zero log leakage; total VM `376.0-433.3 ms` |
+| **`AF_VSOCK`** modern-only flags (`event_idx=off,indirect_desc=off,queue_reset=off`) | `5/5` PASS | `0.075-0.099` | `3.27-3.31` | `30.7-31.1 MiB/s` | - | Matches `--vsock-cid` device string emitted by `gran` |
+| **`AF_VSOCK`** 25-round credit-window stress (`2,662,400 B` / `2.54 MiB`) | `25/25` PASS | - | `4.19` `[1.97, 5.45]` | `23.58 MiB/s` agg. | - | `107.68 ms` total incl. SHA-256 + JSON parse; zero credit stalls |
+| `virtio-console` (`/dev/hvc0`, raw mode `cfmakeraw`, default modern flags) | `5/5` PASS | - | `49.53-51.16` `[40.88, 53.22]` | `~2.0 MiB/s` | `130,156 KiB` (`127.1 MiB`) | `11,651 B` (~`11.6 kB`) kernel boot log leakage; 1-byte RX IRQ bottleneck |
+| `virtio-console` (`event_idx=off,indirect_desc=off,queue_reset=off`) | `5/5` PASS | - | `40.85-49.25` `[39.03, 51.31]` | `2.06-2.49 MiB/s` | - | Single port only (no `VIRTIO_CONSOLE_F_MULTIPORT`); guest read `33.7-50.4 ms` |
+| Second ISA serial (`/dev/ttyS1`, COM2 `0x2f8` IRQ 3) | FAIL (unsupported) | - | - | - | - | `/dev/ttyS1` absent (`ENOENT`); manual `mknod` (`4,65`) fails open with `ENODEV` |
+
+Key IPC findings:
+
+- **`AF_VSOCK` is the clear host-guest IPC primitive:** `13x-17x` faster than `virtio-console`
+  (`1.18-3.31 ms` round-0/median RTT vs `40.85-51.16 ms`), `31-34 MiB/s` stream throughput,
+  sub-`100 us` connect, multi-connection/multi-port clean binary streams, zero kernel console
+  contamination, works with `--net none`, and requires only host access to `/dev/vhost-vsock`
+  (same `kvm` group boundary as `/dev/kvm`).
+- **`virtio-console` (`/dev/hvc0`) bottlenecks confirmed in Asterinas v0.19.0 source:** (1)
+  `aster_console` broadcasts `11,651 B` of kernel boot output and ANSI banner onto every registered
+  console including `/dev/hvc0` even with `console=ttyS0`; (2) the `virtio-console` driver posts
+  1-byte (`0..1`) RX descriptors, generating `4,096` virtqueue IRQs for `4 KiB` of host => guest
+  input (`~80-120 KiB/s` ceiling, while guest => host TX batches 4 KiB pages in `0.17-0.54 ms`).
+- **Second serial (`/dev/ttyS1`) unsupported:** Asterinas v0.19.0 initializes only COM1 (`SERIAL0`
+  => `/dev/ttyS0`, minor `64`).
+
+#### Read-only `ext2` input disk (`--ro-disk`) vs pure in-RAM `--net none` `exec`
+
+5 sequential cold runs each (`1.36 MiB` `.cpio`, `SMP=1`, `512M`, `-nic none`, host peak RSS from
+`wait4(2)` `ru_maxrss`):
+
+| Configuration (5 cold runs each) | Integrity / Write Guard | Mount / Work Median (ms) | Start => `GRAN_READY` Median [min, max] (ms) | Start => Power-Off Median [min, max] (ms) | Peak Host QEMU RSS Median (max) |
+| --- | --- | --- | --- | --- | ---: |
+| Pure in-RAM `--net none` `exec` (`64 KiB` SHA-256) | `5/5` exact SHA-256 | Work `0.37` (guest `boot_ms` `12`) | `329.21` `[322.11, 344.24]` | `355.43` `[349.46, 369.51]` | `129,676 KiB` / `126.64 MiB` (`126.75 MiB`) |
+| `--ro-disk` `16 MiB` `ext2` (`MS_RDONLY` at `/input`, `64 KiB` + `1 MiB` SHA-256) | `5/5` exact SHA-256; `5/5` `EROFS` (`errno=30`); host image SHA-256 unchanged | Mount `8.41` `[8.39, 8.52]`; read+hash `16.28` `[15.40, 23.98]` (guest `boot_ms` `33-41`) | `351.23` `[350.05, 370.94]` | `383.87` `[373.94, 404.92]` (`390.19` w/ off-flags) | `133,336 KiB` / `130.21 MiB` (`130.57 MiB`) |
+
+Attaching, mounting `MS_RDONLY`, and hashing `1.06 MiB` from a `16 MiB` read-only `ext2` image adds
+only `+28.4 ms` wall-clock and `+3.57 MiB` peak host RSS over pure in-RAM `--net none` execution.
+
+Two critical implementation constraints were verified during the probe:
+
+- **QEMU 10.2.1 syntax:** `-device virtio-blk-pci,...,readonly=on` fails at startup with
+  `Property 'virtio-blk-pci.readonly' not found`; `readonly=on` must be placed on `-drive`
+  (`-drive file=<path>,format=raw,cache=none,if=none,id=ro0,readonly=on`).
+- **Mandatory guest `MS_RDONLY`:** Mounting `/dev/vda` with `flags=0` on a QEMU `readonly=on` drive
+  succeeds in Asterinas v0.19.0 and allows writes into guest page cache without returning `EROFS`
+  (leaving the host file unmodified). `gran-init` therefore passes `libc::MS_RDONLY` unconditionally
+  and fails closed on any non-zero `mount(2)` return. During `power_off()`/`sync()`, Asterinas
+  v0.19.0 may still log benign writeback `IoError` lines when flushing `ext2` read metadata against
+  QEMU's `readonly=on` drive; guest write syscalls return `EROFS` (`errno=30`) and the host image
+  remains byte-identical.
+
+#### Outbound TAP and rootless SLIRP (`--net user`) networking probes
+
+| Scenario | Cold Connect / Request (ms) | Warm 2nd Request (ms) | Notes |
+| --- | --- | --- | --- |
+| Outbound TAP (`10.0.2.2` in isolated netns, flushed ARP, distinct ports) | Connect `701.0-701.8`; HTTP 200 `701.5-702.4` (`703.92` from `GRAN_READY`) | Connect `0.054-0.065`; HTTP 200 `0.230-0.276` (`0.109` warm) | Identical to inbound TAP control (`703.01-705.08 ms`); `smoltcp` cold-ARP + SYN retransmit |
+| Outbound TAP reusing same host `IP:port` across rapid back-to-back VMs | Req 1 `1,408.0-1,409.4`; Req 2 `704.3-704.6` | - | Asterinas ephemeral source ports start deterministically at `32769` on every boot, colliding with host `TIME_WAIT` |
+| Rootless SLIRP (`--net user`, outbound to `10.0.2.2`, zero `ip netns`/TAP) | `GRAN_READY` => HTTP 200 `703.92-704.07` (guest connect `702.0-709.3`) | Connect `0.076-0.424` | Same ~`701-705 ms` cold-ARP symmetry as TAP |
+| Rootless SLIRP DNS (`10.0.2.3:53`) + public HTTP (`example.com`) | musl `getaddrinfo()` fails in `15-38 us` (`EADDRNOTAVAIL`); raw UDP bound to `10.0.2.15:0` resolves in `5.77` | DNS `0.434`; public HTTP 200 `7.87-8.09` (TCP connect `1.68-2.17`) | musl binds UDP DNS sockets to `0.0.0.0:0` (`asterinas/asterinas#264`) |
+
+Because `--net user` previously bound `127.0.0.1:18080-:8080` unconditionally, concurrent rootless
+SLIRP guests collided with `EADDRINUSE`; `gran` now binds zero host ports under `--net user` unless
+`--hostfwd` is passed explicitly.
+
+### 6. Measurement scope and limitations
 
 - **Coarse latency buckets and closed-loop concurrency:** Historical multi-tier HTTPS/HTTP runs
   used a closed-loop concurrency harness with power-of-two microsecond histogram buckets (`127 us`,
@@ -259,7 +334,7 @@ memory-constrained or no-swap hosts where thread bursts and `0.0%` cooldown recl
 - **CPU frequency governor:** Runs executed under the host's default `powersave` governor, which
   explains occasional 10-30 ms run-to-run cold-boot jitter.
 
-### 6. Reproducible commands
+### 7. Reproducible commands
 
 Run on an `x86_64` Linux host with `/dev/kvm`, QEMU `10.2+`, and `iproute2`:
 
@@ -284,7 +359,7 @@ Run on an `x86_64` Linux host with `/dev/kvm`, QEMU `10.2+`, and `iproute2`:
     # 4. Measure cold boot-to-ready (GranOS PVH vs Linux 6.16)
     sudo ip netns exec gran-bench target/release/gran run \
       --kernel-kind gran-pvh \
-      --kernel /var/tmp/gran-lab/upstream-asterinas/kernel/target/osdk/asterinas/asterinas-osdk-bin.elf \
+      --kernel /var/tmp/gran-lab/upstream-asterinas/target/osdk/asterinas/asterinas-osdk-bin.elf \
       --initrd /var/tmp/gran-service.cpio \
       --accel kvm --machine q35 --cpus 1 --pin-cpus 0-1 \
       --net tap --tap-ifname tap-gran0 --vhost false --offloads off \

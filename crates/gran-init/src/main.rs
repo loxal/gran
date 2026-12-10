@@ -156,6 +156,10 @@ fn run(boot_start: Instant, is_pid1: bool) -> Result<(), String> {
         } else {
             let _ = fs::create_dir_all(&opts.data_dir);
         }
+        if let Some(dev) = opts.ro_dev.as_deref() {
+            // Fail closed on read-only ext2 mount failure with mandatory MS_RDONLY.
+            sys::mount_ext2_ro_device(dev)?;
+        }
         if opts.net_enabled {
             sys::configure_network();
         }
@@ -226,25 +230,34 @@ fn run_exec_mode(
 ) -> Result<(), String> {
     let mut children = ChildGroup::new();
     let app = spawn_process(&opts.app, &opts.data_dir)?;
+    let app_pid = app.pid();
     children.push(app);
+    let mut forward_guard = sys::ExecShutdownForwardGuard::register(app_pid);
 
-    let mut signaled = false;
     let status = loop {
-        if sys::shutdown_requested() && !signaled {
-            signaled = true;
-            for child in children.as_slice() {
-                if !child.exited {
-                    sys::send_signal(child.pid(), libc::SIGTERM);
+        match sys::wait_any_child_blocking() {
+            sys::WaitAnyResult::Reaped(pid, raw_status) => {
+                if i32::try_from(app_pid) == Ok(pid) {
+                    forward_guard.disarm();
+                }
+                if let Some((name, status)) =
+                    apply_reaped_statuses(children.as_mut_slice(), &[(pid, raw_status)])
+                {
+                    emit_marker(&format_exit_line(name, &status));
+                    break status;
                 }
             }
+            sys::WaitAnyResult::Interrupted => continue,
+            sys::WaitAnyResult::NoChildren => {
+                forward_guard.disarm();
+                for child in children.as_mut_slice() {
+                    child.exited = true;
+                }
+                return Err("exec child disappeared without wait status (ECHILD)".to_string());
+            }
         }
-        let reaped = sys::reap_zombies();
-        if let Some((name, status)) = apply_reaped_statuses(children.as_mut_slice(), &reaped) {
-            emit_marker(&format_exit_line(name, &status));
-            break status;
-        }
-        thread::sleep(Duration::from_millis(10));
     };
+    drop(forward_guard);
 
     let boot_ms = boot_start.elapsed().as_millis();
     emit_marker(&format_ready_line(
@@ -533,9 +546,17 @@ fn terminate_children(children: &mut [SupervisedChild]) {
 mod tests {
     use super::*;
     use mode::parse_ready_url;
+    use std::sync::Mutex;
+
+    /// Serialize tests that spawn child processes so blocking `waitpid(-1, ...)`
+    /// cannot reap a sibling test's child.
+    static CHILD_PROC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn apply_reaped_statuses_marks_all_exited_supervised_children_and_ignores_orphans() {
+        let _guard = CHILD_PROC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let c1 = Command::new("true").spawn().unwrap();
         let c2 = Command::new("true").spawn().unwrap();
         let p1 = c1.id();
@@ -557,6 +578,144 @@ mod tests {
 
         sys::wait_pid_blocking(p1);
         sys::wait_pid_blocking(p2);
+    }
+
+    #[test]
+    fn wait_any_child_blocking_reaps_child_exit_status_immediately() {
+        let _guard = CHILD_PROC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Reaped directly by `sys::wait_any_child_blocking()` below.
+        #[allow(clippy::zombie_processes)]
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        let expected_pid = i32::try_from(child.id()).unwrap();
+
+        let reaped = loop {
+            match sys::wait_any_child_blocking() {
+                sys::WaitAnyResult::Reaped(pid, raw_status) if pid == expected_pid => {
+                    break raw_status;
+                }
+                sys::WaitAnyResult::Reaped(_, _) | sys::WaitAnyResult::Interrupted => continue,
+                sys::WaitAnyResult::NoChildren => panic!("child vanished before waitpid"),
+            }
+        };
+        assert_eq!(sys::format_wait_status(reaped), "exit-code:7");
+    }
+
+    #[test]
+    fn run_exec_mode_propagates_zero_and_nonzero_exit_via_blocking_wait() {
+        let _guard = CHILD_PROC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let data_dir = std::env::temp_dir().join(format!("gran-init-exec-{}", std::process::id()));
+        let kernel = KernelIdentity {
+            sysname: "Linux".to_string(),
+            release: "6.16.0".to_string(),
+            machine: "x86_64".to_string(),
+        };
+
+        let ok_opts = InitOptions::resolve(
+            &["/init".to_string()],
+            &BTreeMap::from([
+                ("GRAN_MODE".to_string(), "exec".to_string()),
+                ("GRAN_EXEC".to_string(), "/bin/sh".to_string()),
+                ("GRAN_ARGS".to_string(), "-c 'exit 0'".to_string()),
+                ("GRAN_DATA_DIR".to_string(), data_dir.display().to_string()),
+            ]),
+            "",
+        )
+        .unwrap();
+        assert!(run_exec_mode(Instant::now(), &ok_opts, &kernel, false).is_ok());
+
+        let fail_opts = InitOptions::resolve(
+            &["/init".to_string()],
+            &BTreeMap::from([
+                ("GRAN_MODE".to_string(), "exec".to_string()),
+                ("GRAN_EXEC".to_string(), "/bin/sh".to_string()),
+                ("GRAN_ARGS".to_string(), "-c 'exit 2'".to_string()),
+                ("GRAN_DATA_DIR".to_string(), data_dir.display().to_string()),
+            ]),
+            "",
+        )
+        .unwrap();
+        let err = run_exec_mode(Instant::now(), &fail_opts, &kernel, false).unwrap_err();
+        assert!(
+            err.contains("exit-code:2"),
+            "expected exit-code:2, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn exec_shutdown_forward_guard_signals_child_even_before_waitpid_and_on_signal() {
+        let _guard = CHILD_PROC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                sys::reset_shutdown_state_for_test();
+            }
+        }
+        let _reset = ResetGuard;
+        sys::reset_shutdown_state_for_test();
+
+        let data_dir =
+            std::env::temp_dir().join(format!("gran-init-exec-sig-{}", std::process::id()));
+        let kernel = KernelIdentity {
+            sysname: "Linux".to_string(),
+            release: "6.16.0".to_string(),
+            machine: "x86_64".to_string(),
+        };
+        let sleep_opts = InitOptions::resolve(
+            &["/init".to_string()],
+            &BTreeMap::from([
+                ("GRAN_MODE".to_string(), "exec".to_string()),
+                ("GRAN_EXEC".to_string(), "/bin/sh".to_string()),
+                ("GRAN_ARGS".to_string(), "-c 'exec sleep 30'".to_string()),
+                ("GRAN_DATA_DIR".to_string(), data_dir.display().to_string()),
+            ]),
+            "",
+        )
+        .unwrap();
+
+        // 1. Signal arriving while run_exec_mode is waiting forwards SIGTERM directly.
+        let trigger = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(80));
+            sys::simulate_shutdown_signal_for_test();
+        });
+        let start = Instant::now();
+        let err = run_exec_mode(Instant::now(), &sleep_opts, &kernel, false).unwrap_err();
+        trigger.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "exec shutdown forwarding stalled: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            err.contains("signal:15"),
+            "expected signal:15 termination, got: {err}"
+        );
+
+        // 2. Signal already pending before register() forwards SIGTERM immediately.
+        let start_pre = Instant::now();
+        let err_pre = run_exec_mode(Instant::now(), &sleep_opts, &kernel, false).unwrap_err();
+        assert!(
+            start_pre.elapsed() < Duration::from_secs(5),
+            "pre-pending shutdown forwarding stalled: {:?}",
+            start_pre.elapsed()
+        );
+        assert!(
+            err_pre.contains("signal:15"),
+            "expected signal:15 termination on pre-pending shutdown, got: {err_pre}"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 
     #[test]

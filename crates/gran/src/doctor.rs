@@ -23,13 +23,14 @@ pub struct DoctorReport {
     pub checks: Vec<CheckItem>,
 }
 
-/// Inspect local QEMU, KVM, vhost-net, mke2fs, openssl, optional HTTP load
-/// tools, and rustup targets.
+/// Inspect local QEMU, KVM, vhost-net, vhost-vsock, mke2fs, openssl, optional
+/// HTTP load tools, and rustup targets.
 pub fn run_doctor() -> DoctorReport {
     let mut checks = vec![
         check_command("qemu-system-x86_64", &["--version"]),
         check_device("/dev/kvm"),
         check_device("/dev/vhost-net"),
+        check_device("/dev/vhost-vsock"),
         check_command("mke2fs", &["-V"]),
         check_command("openssl", &["version"]),
         check_optional_load_tool(),
@@ -185,5 +186,16 @@ mod tests {
         assert!(rendered.contains("linux/x86_64"));
         assert!(rendered.contains("[OK  ] /dev/kvm"));
         assert!(rendered.contains("[MISS] mke2fs"));
+    }
+
+    #[test]
+    fn run_doctor_includes_vhost_vsock_next_to_kvm_and_vhost_net() {
+        let report = run_doctor();
+        let names: Vec<&str> = report.checks.iter().map(|c| c.name.as_str()).collect();
+        let kvm_idx = names.iter().position(|&n| n == "/dev/kvm").unwrap();
+        let net_idx = names.iter().position(|&n| n == "/dev/vhost-net").unwrap();
+        let vsock_idx = names.iter().position(|&n| n == "/dev/vhost-vsock").unwrap();
+        assert_eq!(net_idx, kvm_idx + 1);
+        assert_eq!(vsock_idx, net_idx + 1);
     }
 }

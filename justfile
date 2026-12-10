@@ -21,7 +21,7 @@ test:
 clippy:
     cargo clippy --locked --all-targets -- -D warnings
 
-# Inspect local host readiness (QEMU, KVM, vhost-net, mke2fs, openssl, rustup).
+# Inspect local host readiness (QEMU, KVM, vhost-net, vhost-vsock, mke2fs, openssl, rustup).
 doctor:
     cargo run --locked -p gran -- doctor
 

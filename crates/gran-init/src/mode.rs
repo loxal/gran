@@ -14,6 +14,7 @@ pub const DEFAULT_GUEST_IP: &str = "10.0.2.15";
 pub const DEFAULT_DNS_IP: &str = "10.0.2.3";
 pub const DEFAULT_DATA_DIR: &str = "/tmp/gran-data";
 pub const MOUNTED_DATA_DIR: &str = "/data";
+pub const MOUNTED_RO_DIR: &str = "/input";
 pub const DEFAULT_READY_TIMEOUT_SECS: u64 = 60;
 
 /// Operating mode selected by `--mode` or `GRAN_MODE`.
@@ -163,6 +164,7 @@ pub struct InitOptions {
     pub mode: Mode,
     pub net_enabled: bool,
     pub data_dev: Option<String>,
+    pub ro_dev: Option<String>,
     pub data_dir: String,
     pub nameserver: String,
     pub exit_after_ready: bool,
@@ -207,6 +209,13 @@ impl InitOptions {
         );
 
         let data_dev = lookup("GRAN_DATA_DEV");
+        let ro_dev = lookup("GRAN_RO_DEV");
+        if data_dev.is_some() && ro_dev.is_some() {
+            return Err(
+                "GRAN_DATA_DEV and GRAN_RO_DEV cannot both be set: both map to /dev/vda until dual-disk (/dev/vda + /dev/vdb) enumeration is verified"
+                    .to_string(),
+            );
+        }
         let data_dir = lookup("GRAN_DATA_DIR").unwrap_or_else(|| {
             if data_dev.is_some() {
                 MOUNTED_DATA_DIR.to_string()
@@ -296,6 +305,7 @@ impl InitOptions {
             mode,
             net_enabled,
             data_dev,
+            ro_dev,
             data_dir,
             nameserver,
             exit_after_ready,
@@ -777,9 +787,34 @@ mod tests {
         let cmdline = "GRAN_DATA_DEV=/dev/vda GRAN_NET=none GRAN_PROXY_EXEC=off";
         let opts = InitOptions::resolve(&["/init".to_string()], &BTreeMap::new(), cmdline).unwrap();
         assert_eq!(opts.data_dev.as_deref(), Some("/dev/vda"));
+        assert!(opts.ro_dev.is_none());
         assert_eq!(opts.data_dir, MOUNTED_DATA_DIR);
         assert!(!opts.net_enabled);
         assert_eq!(opts.proxy, ProxyConfig::Disabled);
+    }
+
+    #[test]
+    fn resolves_ro_dev_and_rejects_simultaneous_data_and_ro_dev() {
+        let cmdline = "GRAN_RO_DEV=/dev/vda GRAN_NET=none GRAN_MODE=exec";
+        let opts = InitOptions::resolve(&["/init".to_string()], &BTreeMap::new(), cmdline).unwrap();
+        assert!(opts.data_dev.is_none());
+        assert_eq!(opts.ro_dev.as_deref(), Some("/dev/vda"));
+        assert_eq!(opts.data_dir, DEFAULT_DATA_DIR);
+
+        let err = InitOptions::resolve(
+            &["/init".to_string()],
+            &BTreeMap::new(),
+            "GRAN_DATA_DEV=/dev/vda GRAN_RO_DEV=/dev/vdb",
+        )
+        .unwrap_err();
+        assert!(err.contains("GRAN_DATA_DEV"));
+        assert!(err.contains("GRAN_RO_DEV"));
+
+        // Env GRAN_RO_DEV combined with cmdline GRAN_DATA_DEV also fails fast.
+        let env = BTreeMap::from([("GRAN_RO_DEV".to_string(), "/dev/vda".to_string())]);
+        assert!(
+            InitOptions::resolve(&["/init".to_string()], &env, "GRAN_DATA_DEV=/dev/vda").is_err()
+        );
     }
 
     #[test]

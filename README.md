@@ -19,18 +19,21 @@ atomic-mode page-fault panic, unjournaled `ext2` storage, static IPv4 networking
 - `crates/gran-init` - minimal `libc`-only PID 1 supervisor (`/init`) compiled as a static
   `x86_64-unknown-linux-musl` binary. Runs identically on Asterinas PVH and Linux KVM guests.
   Supports three modes (`probe`, `service`, `exec`), primary app plus optional companion proxy
-  launched concurrently with reverse-order shutdown (`SIGTERM` -> 3 s wait -> `SIGKILL`), stepped
+  launched concurrently with reverse-order shutdown (`SIGTERM` => 3 s wait => `SIGKILL`), stepped
   `1/2/5/10/25 ms` HTTP/1.1 readiness polling, `TcpListener::bind` preconfigured-interface detection
-  (skipping unsupported `SIOCSIF*`/`SIOCADDRT` ioctls on Asterinas), fail-closed `ext2` data-disk
-  mounting on `/data`, bounded `tmpfs` mounts (`/tmp` 512 MiB, `/dev/shm` 128 MiB), single-pass
-  `waitpid(-1, WNOHANG)` zombie reaping, and structured serial markers (`GRAN_PROBE`, `GRAN_READY`,
-  `GRAN_RSS`, `GRAN_SELF_CHECK`, `GRAN_CHILD_EXITED`, `GRAN_EXIT`).
-- `crates/gran` - host CLI to check local KVM/QEMU/toolchain readiness (`doctor`), package
-  deterministic uncompressed SVR4 `newc` `.cpio` (or opt-in `--gzip`) initramfs images
-  (`build-initramfs`), render or boot stripped `q35` QEMU/KVM guests with Linux `--pin-cpus` CPU
-  affinity and pure-Rust HTTP/1.1 smoke checks (`qemu-cmd`, `run`), run multi-round pure-Rust
-  HTTP/1.1 keep-alive benchmarks (`bench`), and generate baseline-vs-candidate Markdown/JSON
-  comparisons (`compare`).
+  (skipping unsupported `SIOCSIF*`/`SIOCADDRT` ioctls on Asterinas), fail-closed `ext2` mounting
+  (read-write `/data` via `GRAN_DATA_DEV` or mandatory `MS_RDONLY` `/input` via `GRAN_RO_DEV`),
+  bounded `tmpfs` mounts (`/tmp` 512 MiB, `/dev/shm` 128 MiB), blocking `waitpid` in `exec` mode,
+  single-pass `waitpid(-1, WNOHANG)` zombie reaping in `service` mode, and structured serial markers
+  (`GRAN_PROBE`, `GRAN_READY`, `GRAN_RSS`, `GRAN_SELF_CHECK`, `GRAN_CHILD_EXITED`, `GRAN_EXIT`).
+- `crates/gran` - host CLI to check local KVM/QEMU/`vhost-net`/`vhost-vsock`/toolchain readiness
+  (`doctor`), package deterministic uncompressed SVR4 `newc` `.cpio` (or opt-in `--gzip`) initramfs
+  images with `/data` and `/input` mountpoints (`build-initramfs`), render or boot stripped `q35`
+  QEMU/KVM guests with protocol-agnostic `--vsock-cid`, fail-closed `--ro-disk`, explicit opt-in
+  `--hostfwd` under `--net user`, Linux `--pin-cpus` CPU affinity, `wait4`-captured host peak QEMU
+  RSS (`host_peak_rss_kib`), clean `exec` exit-code propagation, and pure-Rust HTTP/1.1 smoke checks
+  (`qemu-cmd`, `run`), run multi-round pure-Rust HTTP/1.1 keep-alive benchmarks (`bench`), and
+  generate baseline-vs-candidate Markdown/JSON comparisons (`compare`).
 - `gran-pin.toml` - pinned upstream Asterinas v0.19.0 PVH substrate (`6b1ee839`), `linux_vdso`
   (`8af57177`), `nightly-2026-11-16`, and baseline Linux 6.16.0 bzImage (`cb44d672`).
 - `BENCHMARKS.md` - full empirical benchmark report comparing tuned GranOS against Linux 6.16 KVM
@@ -86,13 +89,36 @@ atomic-mode page-fault panic, unjournaled `ext2` storage, static IPv4 networking
          --cmdline GRAN_READY_URL=http://10.0.2.15:8080/health \
          --smoke --smoke-url http://10.0.2.15:8080/health
 
-       # Rootless zero-network one-shot static binary execution (requires only /dev/kvm)
+       # Service mode with rootless SLIRP and explicit --hostfwd (zero ports bound by default)
        cargo run --locked -p gran -- run \
          --kernel-kind gran-pvh \
          --kernel /path/to/asterinas-osdk-bin.elf \
          --initrd target/gran-service.cpio \
          --accel kvm --machine q35 --cpus 1 \
-         --net none --mode exec
+         --net user --hostfwd 18080:8080 \
+         --mode service \
+         --cmdline GRAN_READY_URL=http://10.0.2.15:8080/health \
+         --smoke
+
+       # Rootless zero-network one-shot static binary execution (requires only /dev/kvm)
+       # With --json, non-zero guest exit codes still emit full RunOutcome JSON (including
+       # host_peak_rss_kib and guest_exit_code) and exit gran with that exact guest code.
+       cargo run --locked -p gran -- run \
+         --kernel-kind gran-pvh \
+         --kernel /path/to/asterinas-osdk-bin.elf \
+         --initrd target/gran-service.cpio \
+         --accel kvm --machine q35 --cpus 1 \
+         --net none --mode exec --json
+
+       # Zero-network execution with AF_VSOCK IPC (--vsock-cid) and read-only ext2 input disk (/input)
+       cargo run --locked -p gran -- run \
+         --kernel-kind gran-pvh \
+         --kernel /path/to/asterinas-osdk-bin.elf \
+         --initrd target/gran-service.cpio \
+         --accel kvm --machine q35 --cpus 1 \
+         --net none --vsock-cid 3 \
+         --ro-disk /path/to/input.ext2 \
+         --mode exec --json
 
 5. Run built-in HTTP/1.1 keep-alive benchmarks and compare tiers:
 
@@ -122,10 +148,15 @@ with `NotIncludeAllComponent(...)`. Always clone into a path with no `/src/` seg
     export LAB=/var/tmp/gran-lab
     export RUSTUP_HOME="$LAB/rustup"
     export CARGO_HOME="$LAB/cargo"
+    mkdir -p "$RUSTUP_HOME" "$CARGO_HOME/bin"
+    cp "$(command -v rustup)" "$CARGO_HOME/bin/rustup"
+    for tool in cargo rustc rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver; do
+      ln -sf rustup "$CARGO_HOME/bin/$tool"
+    done
     export PATH="$CARGO_HOME/bin:$PATH"
 
     # 2. Install Asterinas's pinned nightly toolchain, components, and bare-metal target.
-    rustup toolchain install nightly-2026-11-16 --profile minimal \
+    rustup toolchain install nightly-2026-11-16 --profile minimal --no-self-update \
       -c rust-src -c rustc-dev -c llvm-tools-preview \
       -t x86_64-unknown-none
 
@@ -152,7 +183,7 @@ with `NotIncludeAllComponent(...)`. Always clone into a path with no `/src/` seg
       --features=pvh_boot
 
     # Output PVH ELF (~6.3 MiB, XEN_ELFNOTE_PHYS32_ENTRY at 0x08001238):
-    # $LAB/upstream-asterinas/kernel/target/osdk/asterinas/asterinas-osdk-bin.elf
+    # $LAB/upstream-asterinas/target/osdk/asterinas/asterinas-osdk-bin.elf
 
 ### Guest configuration (`gran-init`)
 
@@ -172,6 +203,7 @@ with `NotIncludeAllComponent(...)`. Always clone into a path with no `/src/` seg
 | `GRAN_PROXY_EXEC` | `/bin/proxy` (auto if present) | Optional companion proxy launched concurrently in `service` mode; set `none` to disable |
 | `GRAN_PROXY_ARGS` / `GRAN_PROXY_WORKDIR` / `GRAN_PROXY_READY_URL` / `GRAN_PROXY_ENV*` | unset | Companion proxy arguments, working directory, readiness URL, and environment |
 | `GRAN_DATA_DEV` / `GRAN_DATA_DIR` | unset / `/tmp/gran-data` | Fail-closed `ext2` block device mounted at `/data`; `GRAN_DATA_DIR` defaults to `/data` when mounted |
+| `GRAN_RO_DEV` | unset | Fail-closed read-only `ext2` block device mounted `MS_RDONLY` at `/input` (set by `--ro-disk`; mutually exclusive with `GRAN_DATA_DEV`) |
 | `GRAN_NAMESERVER` | `10.0.2.3` | Written to `/etc/resolv.conf` (override to `10.0.2.2` or host DNS under `--net tap`) |
 | `GRAN_EXIT_AFTER_READY` / `GRAN_SELF_CHECK` / `GRAN_REPORT_RSS` | `0` / `0` / `0` | Emit ready/RSS/self-check serial markers and optionally power off right after readiness |
 | `GRAN_READY_TIMEOUT_SECS` | `60` | Shared readiness deadline across all configured endpoints |
@@ -228,10 +260,23 @@ allocator measurements are in [BENCHMARKS.md](BENCHMARKS.md).
   vCPU from QEMU's userspace TAP I/O loop. Pinning `SMP=1` + TAP `vhost=off` to one host CPU
   regresses throughput by `30.6%-46.7%` and triggers a warning in `gran`.
 - **Networking and storage limits:** Hardcoded `eth0` `10.0.2.15/24` via `10.0.2.2` (`#3222`),
-  IPv4-only, `0.0.0.0`/`::` wildcard bind returns `EADDRNOTAVAIL` (`#264`), no-op `SO_REUSEPORT`,
-  no `virtio-net` offloads, ~`600 ms` TAP cold ARP, unjournaled `ext2` with abrupt non-ACPI
-  power-off (disposable/lab disks only), and severe emulated `ttyS0` logging throttling (keep guest
-  logs at `warn` or higher during load).
+  IPv4-only, `0.0.0.0`/`::` wildcard bind returns `EADDRNOTAVAIL` (`#264`, which also breaks musl
+  `getaddrinfo()` UDP queries against SLIRP DNS `10.0.2.3:53`), no-op `SO_REUSEPORT`, no
+  `virtio-net` offloads, ~`600-705 ms` cold ARP on both inbound and outbound TAP/SLIRP,
+  deterministic ephemeral TCP source port `32769` across boots (risking host `TIME_WAIT` collisions
+  across rapid back-to-back VMs targeting the same host port), unjournaled `ext2` with abrupt
+  non-ACPI power-off (disposable/lab writable disks only), and severe emulated `ttyS0` logging
+  throttling (keep guest logs at `warn` or higher during load).
+- **Host-guest IPC and read-only disks:** Protocol-agnostic `AF_VSOCK` (`--vsock-cid <CID>`,
+  `3 <= CID < u32::MAX`, requires `/dev/vhost-vsock` and `--machine q35`) works cleanly alongside
+  `--net none` (`1.18-3.31 ms` RTT, `31-34 MiB/s`, zero kernel log leakage). By contrast,
+  `virtio-console` (`/dev/hvc0`) suffers 1-byte RX IRQ throttling and broadcasts `11.6 kB` of
+  kernel boot output onto the port, and `/dev/ttyS1` is unsupported (`COM1`/`ttyS0` only). For
+  read-only input media, `--ro-disk <PATH>` pairs QEMU's `-drive ...,readonly=on` with mandatory
+  guest `MS_RDONLY` at `/input` because QEMU's drive flag alone does not enforce guest `EROFS` on
+  Asterinas; `--ro-disk` and `--data-disk` remain mutually exclusive until dual-disk (`/dev/vda` +
+  `/dev/vdb`) enumeration is verified. Under `--net user`, no `hostfwd` is bound unless `--hostfwd`
+  is explicitly passed so concurrent SLIRP guests never collide with `EADDRINUSE`.
 - **Outbound HTTPS and TAP DNS:** Pass `--ca-bundle /etc/ssl/certs/ca-certificates.crt` to
   `build-initramfs` when guest processes need outbound public HTTPS (`gran-init` automatically sets
   `SSL_CERT_FILE` when present). Under `--net tap`, set `GRAN_NAMESERVER` explicitly (`10.0.2.3` is

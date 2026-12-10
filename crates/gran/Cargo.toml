@@ -18,7 +18,7 @@ path = "src/main.rs"
 clap = { version = "4", features = ["derive"] }
 # Deterministic gzip compression for opt-in `.cpio.gz` initramfs output.
 flate2 = "1"
-# Linux `sched_setaffinity` for `--pin-cpus` and POSIX process signaling.
+# Linux `sched_setaffinity` for `--pin-cpus`, POSIX process signaling, and `wait4`/`rusage` peak RSS.
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

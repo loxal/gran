@@ -30,7 +30,7 @@ use qemu::{
     default_memory_mib_for_mode,
 };
 use runner::{
-    RunOptions, format_cpu_list, parse_cpu_list, parse_http_url, run_qemu,
+    RunOptions, RunOutcome, format_cpu_list, parse_cpu_list, parse_http_url, run_qemu,
     single_core_tap_pin_warning,
 };
 
@@ -47,7 +47,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Check host readiness (QEMU, KVM, vhost-net, mke2fs, openssl, rustup).
+    /// Check host readiness (QEMU, KVM, vhost-net, vhost-vsock, mke2fs, openssl, rustup).
     Doctor {
         /// Emit machine-readable JSON instead of text.
         #[arg(long)]
@@ -179,11 +179,18 @@ struct QemuArgs {
     /// Enable or disable `virtio-net` offloads (defaults to `off` for `--net tap`/`user`; invalid with `--net none`).
     #[arg(long, value_enum)]
     offloads: Option<OffloadsArg>,
-    /// TCP port forward `HOST_PORT:GUEST_PORT` for `--net user` (repeatable; defaults to `18080:8080`).
+    /// TCP port forward `HOST_PORT:GUEST_PORT` for `--net user` (repeatable; none bound by default).
     #[arg(long = "hostfwd")]
     hostfwds: Vec<String>,
+    /// Attach an AF_VSOCK device with guest CID (`3 <= CID < 4294967295`; requires `--machine q35`).
+    #[arg(long, value_name = "CID")]
+    vsock_cid: Option<u32>,
+    /// Attach a writable raw ext2 data disk mounted at `/data` (cannot combine with `--ro-disk`).
     #[arg(long)]
     data_disk: Option<PathBuf>,
+    /// Attach a read-only raw ext2 input disk mounted `MS_RDONLY` at `/input` (cannot combine with `--data-disk`).
+    #[arg(long)]
+    ro_disk: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = GuestMode::Service)]
     mode: GuestMode,
     #[arg(long, default_value_t = false)]
@@ -238,17 +245,11 @@ impl QemuArgs {
                     OffloadsArg::Off => Offloads::Off,
                     OffloadsArg::On => Offloads::On,
                 };
-                let hostfwds = if self.hostfwds.is_empty() {
-                    vec![PortForward {
-                        host_port: 18080,
-                        guest_port: 8080,
-                    }]
-                } else {
-                    self.hostfwds
-                        .iter()
-                        .map(|raw| PortForward::parse(raw))
-                        .collect::<Result<Vec<_>, _>>()?
-                };
+                let hostfwds = self
+                    .hostfwds
+                    .iter()
+                    .map(|raw| PortForward::parse(raw))
+                    .collect::<Result<Vec<_>, _>>()?;
                 NetConfig::User { hostfwds, offloads }
             }
         };
@@ -276,7 +277,9 @@ impl QemuArgs {
             cpus: self.cpus,
             memory_mib,
             net,
+            vsock_cid: self.vsock_cid,
             data_disk: self.data_disk.clone(),
+            ro_disk: self.ro_disk.clone(),
             mode: mode_str.to_string(),
             exit_after_ready: self.exit_after_ready,
             self_check: self.self_check,
@@ -366,6 +369,17 @@ impl RunArgs {
                     .to_string(),
             );
         }
+        if self.smoke
+            && self.qemu.mode == GuestMode::Service
+            && self.qemu.net == NetModeArg::User
+            && self.smoke_url.is_none()
+            && self.qemu.hostfwds.is_empty()
+        {
+            return Err(
+                "--smoke in service mode with --net user requires --hostfwd HOST_PORT:GUEST_PORT or --smoke-url http://..."
+                    .to_string(),
+            );
+        }
         if let Some(url) = self.smoke_url.as_deref() {
             parse_http_url(url)?;
         }
@@ -452,7 +466,7 @@ struct CompareArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("gran: {err}");
             ExitCode::FAILURE
@@ -460,7 +474,35 @@ fn main() -> ExitCode {
     }
 }
 
-fn dispatch(cli: Cli) -> Result<(), String> {
+fn run_outcome_exit_code(outcome: &RunOutcome) -> ExitCode {
+    if outcome.ready.mode != "exec" {
+        return ExitCode::SUCCESS;
+    }
+    if let Some(code) = outcome.guest_exit_code {
+        return if code == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(code.clamp(1, 255) as u8)
+        };
+    }
+    match outcome.exit_status.as_deref() {
+        Some("exit-code:0") | Some("exit:0") => ExitCode::SUCCESS,
+        Some(status) => {
+            if let Some(sig) = status
+                .strip_prefix("signal:")
+                .and_then(|s| s.parse::<i32>().ok())
+                && sig > 0
+            {
+                ExitCode::from(sig.saturating_add(128).clamp(1, 255) as u8)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        None => ExitCode::FAILURE,
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
         Commands::Doctor { json } => {
             let report = run_doctor();
@@ -471,9 +513,12 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             } else {
                 print!("{}", render_doctor_text(&report));
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
-        Commands::BuildInitramfs(args) => handle_build_initramfs(args),
+        Commands::BuildInitramfs(args) => {
+            handle_build_initramfs(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::QemuCmd(args) => {
             let spec = args.to_spec()?;
             let (cmd, warning) = format_qemu_cmd(&spec, args.pin_cpus.as_deref())?;
@@ -481,7 +526,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 eprintln!("gran: warning: {warn}");
             }
             println!("{cmd}");
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Run(args) => {
             let (spec, opts) = args.build_run_inputs()?;
@@ -491,13 +536,20 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                     .map_err(|e| format!("serialize RunOutcome: {e}"))?;
                 println!("{s}");
             } else {
-                println!(
+                let mut summary = format!(
                     "ready mode={} guest_boot_ms={} host_ready_ms={} kernel={}",
                     outcome.ready.mode,
                     outcome.ready.boot_ms,
                     outcome.host_ready_ms,
                     outcome.ready.kernel.as_deref().unwrap_or("unknown"),
                 );
+                if let Some(rss) = outcome.host_peak_rss_kib {
+                    summary.push_str(&format!(" host_peak_rss_kib={rss}"));
+                }
+                if let Some(status) = outcome.exit_status.as_deref() {
+                    summary.push_str(&format!(" exit_status={status}"));
+                }
+                println!("{summary}");
                 for check in &outcome.smoke_checks {
                     println!(
                         "smoke [{}] {}: {}",
@@ -507,7 +559,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                     );
                 }
             }
-            Ok(())
+            Ok(run_outcome_exit_code(&outcome))
         }
         Commands::Bench(args) => {
             let (warmup_duration_secs, warmup_requests) =
@@ -553,7 +605,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 write_text_file(&path, &md)?;
             }
             print!("{md}");
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Compare(args) => {
             let base_raw = fs::read_to_string(&args.baseline)
@@ -575,7 +627,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 write_text_file(&path, &md)?;
             }
             print!("{md}");
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -598,7 +650,7 @@ fn static_bench_fixtures() -> Vec<(&'static str, Vec<u8>)> {
 fn assemble_initramfs(args: &BuildInitramfsArgs) -> Result<CpioBuilder, String> {
     let mut builder = CpioBuilder::new();
     for dir in [
-        "/bin", "/data", "/dev", "/dev/shm", "/etc", "/proc", "/sys", "/tmp",
+        "/bin", "/data", "/dev", "/dev/shm", "/etc", "/input", "/proc", "/sys", "/tmp",
     ] {
         builder.add_dir(dir, 0o755)?;
     }
@@ -1260,6 +1312,8 @@ mod tests {
         };
         let paths = assemble_initramfs(&args).unwrap().entry_paths();
         assert!(paths.iter().any(|p| p == "init"));
+        assert!(paths.iter().any(|p| p == "data"));
+        assert!(paths.iter().any(|p| p == "input"));
         assert!(paths.iter().any(|p| p == "bin/app"));
         assert!(paths.iter().any(|p| p == "bin/proxy"));
         assert!(paths.iter().any(|p| p == "bin/helper"));
@@ -1312,6 +1366,255 @@ mod tests {
         assert_eq!(fixtures[2].1.len(), 4096);
         assert_eq!(fixtures[3].1.len(), 65_536);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_supports_vsock_cid_ro_disk_explicit_user_hostfwd_and_exec_exit_codes() {
+        // Default --net user binds zero hostfwds across probe, exec, and service.
+        for mode in ["probe", "exec", "service"] {
+            let cli = Cli::try_parse_from([
+                "gran", "qemu-cmd", "--kernel", "k", "--initrd", "i", "--net", "user", "--mode",
+                mode,
+            ])
+            .unwrap();
+            let Commands::QemuCmd(qa) = cli.command else {
+                panic!("expected QemuCmd");
+            };
+            let spec = qa.to_spec().unwrap();
+            assert_eq!(
+                spec.net,
+                NetConfig::User {
+                    hostfwds: Vec::new(),
+                    offloads: Offloads::Off,
+                },
+                "--net user in mode {mode} must bind zero hostfwds by default"
+            );
+        }
+
+        // `--net user --mode service --smoke` without --hostfwd or --smoke-url fails fast.
+        let user_smoke_missing = Cli::try_parse_from([
+            "gran", "run", "--kernel", "k", "--initrd", "i", "--net", "user", "--mode", "service",
+            "--smoke",
+        ])
+        .unwrap();
+        let Commands::Run(ra_missing) = user_smoke_missing.command else {
+            panic!("expected Run");
+        };
+        let err = ra_missing.build_run_inputs().unwrap_err();
+        assert!(err.contains("--hostfwd"));
+        assert!(err.contains("--smoke-url"));
+
+        // Passing explicit --hostfwd or --smoke-url succeeds under `--net user --smoke`.
+        let user_smoke_fwd = Cli::try_parse_from([
+            "gran",
+            "run",
+            "--kernel",
+            "k",
+            "--initrd",
+            "i",
+            "--net",
+            "user",
+            "--hostfwd",
+            "18081:8080",
+            "--mode",
+            "service",
+            "--smoke",
+        ])
+        .unwrap();
+        let Commands::Run(ra_fwd) = user_smoke_fwd.command else {
+            panic!("expected Run");
+        };
+        assert!(ra_fwd.build_run_inputs().is_ok());
+
+        let user_smoke_url = Cli::try_parse_from([
+            "gran",
+            "run",
+            "--kernel",
+            "k",
+            "--initrd",
+            "i",
+            "--net",
+            "user",
+            "--mode",
+            "service",
+            "--smoke",
+            "--smoke-url",
+            "http://127.0.0.1:18082/health",
+        ])
+        .unwrap();
+        let Commands::Run(ra_url) = user_smoke_url.command else {
+            panic!("expected Run");
+        };
+        assert!(ra_url.build_run_inputs().is_ok());
+
+        // `--net user --mode probe --smoke` and `--mode exec --smoke` need no hostfwd.
+        for mode in ["probe", "exec"] {
+            let cli = Cli::try_parse_from([
+                "gran", "run", "--kernel", "k", "--initrd", "i", "--net", "user", "--mode", mode,
+                "--smoke",
+            ])
+            .unwrap();
+            let Commands::Run(ra) = cli.command else {
+                panic!("expected Run");
+            };
+            assert!(
+                ra.build_run_inputs().is_ok(),
+                "--mode {mode} --net user --smoke must not require --hostfwd"
+            );
+        }
+
+        // `--vsock-cid` composes with `--net none` and `--ro-disk`, rejects reserved CIDs and microvm.
+        let vsock_ro = Cli::try_parse_from([
+            "gran",
+            "qemu-cmd",
+            "--kernel",
+            "k",
+            "--initrd",
+            "i",
+            "--net",
+            "none",
+            "--vsock-cid",
+            "3",
+            "--ro-disk",
+            "/tmp/input.ext2",
+            "--mode",
+            "exec",
+        ])
+        .unwrap();
+        let Commands::QemuCmd(qa_vsock) = vsock_ro.command else {
+            panic!("expected QemuCmd");
+        };
+        let spec_vsock = qa_vsock.to_spec().unwrap();
+        assert_eq!(spec_vsock.vsock_cid, Some(3));
+        assert_eq!(spec_vsock.ro_disk, Some(PathBuf::from("/tmp/input.ext2")));
+
+        for bad_cid in ["0", "1", "2", "4294967295"] {
+            let cli = Cli::try_parse_from([
+                "gran",
+                "qemu-cmd",
+                "--kernel",
+                "k",
+                "--initrd",
+                "i",
+                "--vsock-cid",
+                bad_cid,
+            ])
+            .unwrap();
+            let Commands::QemuCmd(qa) = cli.command else {
+                panic!("expected QemuCmd");
+            };
+            assert!(qa.to_spec().is_err(), "CID {bad_cid} must fail");
+        }
+
+        let microvm_vsock = Cli::try_parse_from([
+            "gran",
+            "qemu-cmd",
+            "--kernel",
+            "k",
+            "--initrd",
+            "i",
+            "--machine",
+            "microvm",
+            "--vsock-cid",
+            "3",
+        ])
+        .unwrap();
+        let Commands::QemuCmd(qa_mv) = microvm_vsock.command else {
+            panic!("expected QemuCmd");
+        };
+        assert!(qa_mv.to_spec().is_err());
+
+        // Combining `--ro-disk` and `--data-disk` fails fast.
+        let both_disks = Cli::try_parse_from([
+            "gran",
+            "qemu-cmd",
+            "--kernel",
+            "k",
+            "--initrd",
+            "i",
+            "--ro-disk",
+            "/tmp/ro.ext2",
+            "--data-disk",
+            "/tmp/data.ext2",
+        ])
+        .unwrap();
+        let Commands::QemuCmd(qa_disks) = both_disks.command else {
+            panic!("expected QemuCmd");
+        };
+        assert!(qa_disks.to_spec().is_err());
+
+        // Exec exit code mapping preserves exact codes (0, 1, 2, clamped 255, and 128+sig).
+        let make_outcome = |mode: &str, status: Option<&str>, code: Option<i32>| RunOutcome {
+            ready: runner::ReadyEvent {
+                mode: mode.to_string(),
+                boot_ms: 10,
+                kernel: Some("Linux:5.13.0".to_string()),
+                fields: std::collections::BTreeMap::new(),
+            },
+            host_ready_ms: 100,
+            host_peak_rss_kib: Some(130_000),
+            probe: None,
+            rss_kib: std::collections::BTreeMap::new(),
+            self_check: None,
+            exit_status: status.map(str::to_string),
+            guest_exit_code: code,
+            smoke_checks: Vec::new(),
+        };
+        assert_eq!(
+            run_outcome_exit_code(&make_outcome("service", None, None)),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_outcome_exit_code(&make_outcome("exec", Some("exit-code:0"), Some(0))),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_outcome_exit_code(&make_outcome("exec", Some("exit-code:1"), Some(1))),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            run_outcome_exit_code(&make_outcome("exec", Some("exit-code:2"), Some(2))),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            run_outcome_exit_code(&make_outcome("exec", Some("exit-code:300"), Some(300))),
+            ExitCode::from(255)
+        );
+        assert_eq!(
+            run_outcome_exit_code(&make_outcome("exec", Some("signal:9"), None)),
+            ExitCode::from(137)
+        );
+
+        // End-to-end dispatch of `gran run --mode exec --json` returns the exact
+        // non-zero guest exit code without returning Err or dropping RunOutcome.
+        let dir = create_test_temp_dir("gran-exec-dispatch");
+        let fake_qemu = dir.join("fake-qemu.sh");
+        fs::write(
+            &fake_qemu,
+            "#!/bin/sh\necho 'GRAN_EXIT name=app status=exit-code:2'\necho 'GRAN_READY mode=exec boot_ms=3 kernel=Linux:5.13.0'\necho 'GRAN_RSS init_kib=512 total_kib=512'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_qemu, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "gran",
+            "run",
+            "--qemu-bin",
+            &fake_qemu.display().to_string(),
+            "--kernel",
+            "k",
+            "--initrd",
+            "i",
+            "--net",
+            "none",
+            "--mode",
+            "exec",
+            "--quiet-serial",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(dispatch(cli).unwrap(), ExitCode::from(2));
         let _ = fs::remove_dir_all(&dir);
     }
 }

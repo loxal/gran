@@ -96,7 +96,7 @@ pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
 }
 
 /// Compute the stepped readiness-poll backoff in milliseconds for a 1-indexed
-/// retry attempt: `1 -> 2 -> 5 -> 10 -> 25 ms`.
+/// retry attempt: `1 => 2 => 5 => 10 => 25 ms`.
 pub fn poll_backoff_ms(attempt: u32) -> u64 {
     match attempt {
         0..=10 => 1,

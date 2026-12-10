@@ -9,16 +9,60 @@
 use std::fs;
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::mode::{
-    DEFAULT_DNS_IP, DEFAULT_GUEST_IP, KernelIdentity, MOUNTED_DATA_DIR, ProbeReport,
+    DEFAULT_DNS_IP, DEFAULT_GUEST_IP, KernelIdentity, MOUNTED_DATA_DIR, MOUNTED_RO_DIR, ProbeReport,
 };
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_FORWARD_PID: AtomicI32 = AtomicI32::new(0);
+
+/// Atomically forward `SIGTERM` at most once to the registered `exec`-mode
+/// child PID. Uses only lock-free atomics and POSIX async-signal-safe `kill(2)`.
+fn forward_shutdown_to_exec_child() {
+    let pid = SHUTDOWN_FORWARD_PID.swap(0, Ordering::SeqCst);
+    if pid > 0 {
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGTERM);
+        }
+    }
+}
 
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    forward_shutdown_to_exec_child();
+}
+
+/// RAII registration that forwards `SIGTERM`/`SIGINT` directly to the active
+/// `exec`-mode child inside the signal handler, closing the POSIX window
+/// between checking `shutdown_requested()` and entering blocking `waitpid`.
+pub struct ExecShutdownForwardGuard {
+    _private: (),
+}
+
+impl ExecShutdownForwardGuard {
+    pub fn register(pid: u32) -> Self {
+        if let Ok(raw) = i32::try_from(pid)
+            && raw > 0
+        {
+            SHUTDOWN_FORWARD_PID.store(raw, Ordering::SeqCst);
+            if shutdown_requested() {
+                forward_shutdown_to_exec_child();
+            }
+        }
+        Self { _private: () }
+    }
+
+    pub fn disarm(&mut self) {
+        SHUTDOWN_FORWARD_PID.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Drop for ExecShutdownForwardGuard {
+    fn drop(&mut self) {
+        self.disarm();
+    }
 }
 
 /// Install `SIGTERM` and `SIGINT` handlers that flag a clean shutdown.
@@ -35,6 +79,17 @@ pub fn install_signal_handlers() {
 
 pub fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub fn simulate_shutdown_signal_for_test() {
+    handle_shutdown_signal(libc::SIGTERM);
+}
+
+#[cfg(test)]
+pub fn reset_shutdown_state_for_test() {
+    SHUTDOWN_FORWARD_PID.store(0, Ordering::SeqCst);
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
 }
 
 /// Send `SIGTERM` or `SIGKILL` to a child PID.
@@ -73,6 +128,37 @@ pub fn reap_zombies() -> Vec<(i32, i32)> {
         }
     }
     reaped
+}
+
+/// Result of a single blocking `waitpid(-1, &status, 0)` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitAnyResult {
+    /// Reaped child `(pid, raw_status)`.
+    Reaped(i32, i32),
+    /// Interrupted by a signal (`EINTR`); caller should check shutdown state and retry.
+    Interrupted,
+    /// No waitable child remains (`ECHILD`) or another terminal error occurred.
+    NoChildren,
+}
+
+/// Wait for any child process (including adopted orphans when running as PID 1)
+/// with blocking `waitpid(-1, &status, 0)`.
+///
+/// Signal handlers are installed with `sa_flags = 0` (without `SA_RESTART`), so
+/// `SIGTERM`/`SIGINT` interrupts this call cleanly with [`WaitAnyResult::Interrupted`].
+pub fn wait_any_child_blocking() -> WaitAnyResult {
+    let mut status: libc::c_int = 0;
+    let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+    if pid > 0 {
+        WaitAnyResult::Reaped(pid, status)
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            WaitAnyResult::Interrupted
+        } else {
+            WaitAnyResult::NoChildren
+        }
+    }
 }
 
 /// Block until a specific child PID has exited (used after `SIGKILL`).
@@ -272,6 +358,45 @@ pub fn mount_ext2_data_device(dev: &str) -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 pub fn mount_ext2_data_device(_dev: &str) -> Result<(), String> {
     let _ = MOUNTED_DATA_DIR;
+    Ok(())
+}
+
+/// Mount the requested read-only ext2 input block device on `/input` with
+/// mandatory `MS_RDONLY`.
+///
+/// Fails closed on any non-zero `mount(2)` return: QEMU's `-drive readonly=on`
+/// alone still permits writes into guest page cache on Asterinas unless
+/// `MS_RDONLY` is passed on the guest mount call.
+#[cfg(target_os = "linux")]
+pub fn mount_ext2_ro_device(dev: &str) -> Result<(), String> {
+    use std::ffi::CString;
+
+    fs::create_dir_all(MOUNTED_RO_DIR).map_err(|e| format!("create {MOUNTED_RO_DIR}: {e}"))?;
+    let c_src = CString::new(dev)
+        .map_err(|_| format!("invalid GRAN_RO_DEV containing NUL byte: {dev:?}"))?;
+    let c_tgt = CString::new(MOUNTED_RO_DIR).expect("static cstr");
+    let c_fs = CString::new("ext2").expect("static cstr");
+    let rc = unsafe {
+        libc::mount(
+            c_src.as_ptr(),
+            c_tgt.as_ptr(),
+            c_fs.as_ptr(),
+            libc::MS_RDONLY,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "mount read-only ext2 {dev} on {MOUNTED_RO_DIR} failed: {err}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn mount_ext2_ro_device(_dev: &str) -> Result<(), String> {
+    let _ = MOUNTED_RO_DIR;
     Ok(())
 }
 

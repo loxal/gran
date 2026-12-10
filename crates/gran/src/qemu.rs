@@ -25,6 +25,10 @@ pub const GRAN_PVH_MIN_MEMORY_MIB: u32 = 512;
 pub const Q35_STRIPPED_FLAGS: &str =
     "sata=off,smbus=off,hpet=off,graphics=off,usb=off,vmport=off,dump-guest-core=off";
 
+/// Minimum valid guest `AF_VSOCK` context ID (`0=hypervisor`, `1=local`,
+/// `2=host`, and `u32::MAX=VMADDR_CID_ANY` are reserved).
+pub const MIN_GUEST_VSOCK_CID: u32 = 3;
+
 /// Right-sized default guest RAM in MiB for each guest mode:
 /// - `probe` / `exec`: `512 MiB` (`max-ram-below-4g=256M`, ~162 MiB idle QEMU RSS)
 /// - `service`: `1024 MiB` (`max-ram-below-4g=512M`, avoids 512 MiB post-load pressure)
@@ -118,7 +122,9 @@ pub struct QemuSpec {
     pub cpus: u8,
     pub memory_mib: u32,
     pub net: NetConfig,
+    pub vsock_cid: Option<u32>,
     pub data_disk: Option<PathBuf>,
+    pub ro_disk: Option<PathBuf>,
     pub mode: String,
     pub exit_after_ready: bool,
     pub self_check: bool,
@@ -140,6 +146,26 @@ impl QemuSpec {
                 "GranOS PVH requires at least {GRAN_PVH_MIN_MEMORY_MIB} MiB RAM (got {} MiB): Asterinas XEN_ELFNOTE_PHYS32_ENTRY (0x08001238) faults when max-ram-below-4g <= 128M",
                 self.memory_mib
             ));
+        }
+        if let Some(cid) = self.vsock_cid {
+            if cid < MIN_GUEST_VSOCK_CID || cid == u32::MAX {
+                return Err(format!(
+                    "invalid --vsock-cid {cid}: guest CID must satisfy 3 <= CID < {} (0, 1, 2, and VMADDR_CID_ANY are reserved)",
+                    u32::MAX
+                ));
+            }
+            if self.machine == Machine::Microvm {
+                return Err(
+                    "--vsock-cid cannot be combined with --machine microvm (virtio-mmio vsock is unverified; use --machine q35)"
+                        .to_string(),
+                );
+            }
+        }
+        if self.data_disk.is_some() && self.ro_disk.is_some() {
+            return Err(
+                "--ro-disk and --data-disk cannot be combined: single-block-device assignment maps deterministically to /dev/vda until dual-disk (/dev/vda + /dev/vdb) enumeration is verified"
+                    .to_string(),
+            );
         }
         Ok(())
     }
@@ -255,7 +281,16 @@ impl QemuSpec {
             }
         }
 
-        // Optional ext2 data block device.
+        // Optional host-guest AF_VSOCK device (composable with any --net mode,
+        // including --net none).
+        if let Some(cid) = self.vsock_cid {
+            args.push("-device".to_string());
+            args.push(format!(
+                "vhost-vsock-pci,guest-cid={cid},disable-legacy=on,disable-modern=off,event_idx=off,indirect_desc=off,queue_reset=off"
+            ));
+        }
+
+        // Optional writable ext2 data block device.
         if let Some(disk) = &self.data_disk {
             let escaped_disk = escape_qemu_opt_value(&disk.display().to_string());
             args.push("-drive".to_string());
@@ -263,13 +298,21 @@ impl QemuSpec {
                 "file={escaped_disk},format=raw,cache=none,if=none,id=data0"
             ));
             args.push("-device".to_string());
-            if use_mmio {
-                args.push("virtio-blk-device,drive=data0".to_string());
-            } else {
-                args.push(
-                    "virtio-blk-pci,drive=data0,disable-legacy=on,disable-modern=off".to_string(),
-                );
-            }
+            args.push(virtio_blk_device_arg("data0", use_mmio));
+        }
+
+        // Optional read-only ext2 input block device.
+        // QEMU 10.2.1 requires `readonly=on` on `-drive` rather than on
+        // `-device virtio-blk-pci`, and `gran-init` pairs this with mandatory
+        // `MS_RDONLY` at `/input`.
+        if let Some(disk) = &self.ro_disk {
+            let escaped_disk = escape_qemu_opt_value(&disk.display().to_string());
+            args.push("-drive".to_string());
+            args.push(format!(
+                "file={escaped_disk},format=raw,cache=none,if=none,id=ro0,readonly=on"
+            ));
+            args.push("-device".to_string());
+            args.push(virtio_blk_device_arg("ro0", use_mmio));
         }
 
         // Entropy device for TLS / getrandom.
@@ -318,6 +361,9 @@ impl QemuSpec {
         if self.data_disk.is_some() {
             parts.push("GRAN_DATA_DEV=/dev/vda".to_string());
         }
+        if self.ro_disk.is_some() {
+            parts.push("GRAN_RO_DEV=/dev/vda".to_string());
+        }
         parts.push(format!("GRAN_MODE={}", self.mode));
         if self.exit_after_ready {
             parts.push("GRAN_EXIT_AFTER_READY=1".to_string());
@@ -340,6 +386,16 @@ impl QemuSpec {
 /// Escape literal commas in QEMU keyval option values by doubling them.
 fn escape_qemu_opt_value(value: &str) -> String {
     value.replace(',', ",,")
+}
+
+fn virtio_blk_device_arg(drive_id: &str, use_mmio: bool) -> String {
+    if use_mmio {
+        format!("virtio-blk-device,drive={drive_id}")
+    } else {
+        format!(
+            "virtio-blk-pci,drive={drive_id},disable-legacy=on,disable-modern=off,event_idx=off,indirect_desc=off,queue_reset=off"
+        )
+    }
 }
 
 fn virtio_net_device_arg(offloads: Offloads, use_mmio: bool) -> String {
@@ -382,7 +438,9 @@ mod tests {
             cpus: 1,
             memory_mib: 512,
             net,
+            vsock_cid: None,
             data_disk: None,
+            ro_disk: None,
             mode: "service".to_string(),
             exit_after_ready: false,
             self_check: false,
@@ -588,5 +646,97 @@ mod tests {
             args.iter()
                 .any(|a| a == "file=/tmp/a,,b.ext2,format=raw,cache=none,if=none,id=data0")
         );
+        assert!(args.iter().any(|a| {
+            a == "virtio-blk-pci,drive=data0,disable-legacy=on,disable-modern=off,event_idx=off,indirect_desc=off,queue_reset=off"
+        }));
+    }
+
+    #[test]
+    fn vsock_cid_validates_bounds_rejects_microvm_and_emits_device() {
+        let mut spec = sample_spec(
+            KernelKind::GranPvh,
+            Accel::Kvm,
+            Machine::Q35,
+            NetConfig::None,
+        );
+
+        for invalid in [0, 1, 2, u32::MAX] {
+            spec.vsock_cid = Some(invalid);
+            assert!(
+                spec.validate().is_err(),
+                "reserved vsock CID {invalid} must be rejected"
+            );
+        }
+
+        for valid in [3, 42, u32::MAX - 1] {
+            spec.vsock_cid = Some(valid);
+            assert!(
+                spec.validate().is_ok(),
+                "valid vsock CID {valid} must be accepted"
+            );
+        }
+
+        spec.vsock_cid = Some(7);
+        let args = spec.build_args();
+        assert!(args.iter().any(|a| {
+            a == "vhost-vsock-pci,guest-cid=7,disable-legacy=on,disable-modern=off,event_idx=off,indirect_desc=off,queue_reset=off"
+        }));
+        assert!(args.iter().any(|a| a == "none"));
+        assert!(spec.build_cmdline().contains("GRAN_NET=none"));
+
+        spec.machine = Machine::Microvm;
+        let err = spec.validate().unwrap_err();
+        assert!(err.contains("microvm"));
+    }
+
+    #[test]
+    fn ro_disk_emits_readonly_drive_escapes_commas_and_rejects_data_disk_combo() {
+        let mut spec = sample_spec(
+            KernelKind::GranPvh,
+            Accel::Kvm,
+            Machine::Q35,
+            NetConfig::None,
+        );
+        spec.ro_disk = Some(PathBuf::from("/tmp/in,put.ext2"));
+        assert!(spec.validate().is_ok());
+
+        let args = spec.build_args();
+        assert!(args.iter().any(
+            |a| a == "file=/tmp/in,,put.ext2,format=raw,cache=none,if=none,id=ro0,readonly=on"
+        ));
+        assert!(args.iter().any(|a| {
+            a == "virtio-blk-pci,drive=ro0,disable-legacy=on,disable-modern=off,event_idx=off,indirect_desc=off,queue_reset=off"
+        }));
+        assert!(spec.build_cmdline().contains("GRAN_RO_DEV=/dev/vda"));
+        assert!(!spec.build_cmdline().contains("GRAN_DATA_DEV="));
+
+        // Microvm uses virtio-blk-device for --ro-disk.
+        spec.machine = Machine::Microvm;
+        assert!(spec.validate().is_ok());
+        let mmio_args = spec.build_args();
+        assert!(mmio_args.iter().any(|a| a == "virtio-blk-device,drive=ro0"));
+
+        // Combining --ro-disk and --data-disk fails fast.
+        spec.machine = Machine::Q35;
+        spec.data_disk = Some(PathBuf::from("/tmp/data.ext2"));
+        let err = spec.validate().unwrap_err();
+        assert!(err.contains("--ro-disk"));
+        assert!(err.contains("--data-disk"));
+    }
+
+    #[test]
+    fn net_user_without_hostfwds_emits_no_hostfwd_binding() {
+        let spec = sample_spec(
+            KernelKind::GranPvh,
+            Accel::Kvm,
+            Machine::Q35,
+            NetConfig::User {
+                hostfwds: Vec::new(),
+                offloads: Offloads::Off,
+            },
+        );
+        let args = spec.build_args();
+        assert!(args.iter().any(|a| a == "user,id=net0"));
+        assert!(!args.iter().any(|a| a.contains("hostfwd=")));
     }
 }
