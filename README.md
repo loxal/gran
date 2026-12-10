@@ -39,6 +39,7 @@ atomic-mode page-fault panic, unjournaled `ext2` storage, static IPv4 networking
 - `BENCHMARKS.md` - full empirical benchmark report comparing tuned GranOS against Linux 6.16 KVM
   and all four Docker-equivalent Podman/`crun` container networking modes, plus accepted/rejected
   QEMU ablations and a static-musl allocator study.
+- `TODO.md` - February 2027 GranOS re-evaluation checklist and gated follow-up engineering items.
 
 ### Quick start
 
